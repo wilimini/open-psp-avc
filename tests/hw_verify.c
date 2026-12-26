@@ -1,10 +1,12 @@
 /*
- * hw_verify.c - Standalone PSP-3000 hardware verification for open-psp-avc
+ * hw_verify.c - Standalone PSP-3000 kernel-mode hardware verification for open-psp-avc
  *
  * Runs open-psp-avc directly on ME Custom Core (zero Sony me_t2img.img!),
  * decodes Annex-B H.264 stream from host0:/results/bench480/in.h264,
  * writes linear YUV420P output to host0:/results/bench480/out.yuv,
  * and logs per-frame timings & stats to host0:/results/bench480/hw_verify_res.txt.
+ *
+ * Pure kernel PRX: zero libc (-lc) or ForUser imports.
  */
 
 #include <pspkernel.h>
@@ -12,8 +14,6 @@
 #include <psputilsforkernel.h>
 #include <me-core-mapper/hw-registers.h>
 #include <custom_core_runtime.h>
-#include <stdio.h>
-#include <string.h>
 #include <stdint.h>
 
 #include "open_avc.h"
@@ -59,11 +59,68 @@ typedef struct __attribute__((aligned(64))) {
 
 static VerifyJob g_job __attribute__((aligned(64)));
 
+/* Self-contained memory/log helpers (zero libc dependency) */
+static void k_memset(void *dst, uint8_t val, size_t n)
+{
+    volatile uint8_t *p = (volatile uint8_t *)dst;
+    while (n--) *p++ = val;
+}
+
+static void k_memcpy(void *dst, const void *src, size_t n)
+{
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    while (n--) *d++ = *s++;
+}
+
+static char g_log[16384];
+static int  g_log_len = 0;
+
+static void log_ch(char c)
+{
+    if (g_log_len < (int)sizeof(g_log) - 1) {
+        g_log[g_log_len++] = c;
+        g_log[g_log_len] = '\0';
+    }
+}
+
+static void log_str(const char *s)
+{
+    while (*s) log_ch(*s++);
+}
+
+static void log_u32(uint32_t v)
+{
+    char tmp[16];
+    int n = 0;
+    if (v == 0) { log_ch('0'); return; }
+    while (v > 0 && n < 16) { tmp[n++] = (char)('0' + (v % 10u)); v /= 10u; }
+    while (n--) log_ch(tmp[n]);
+}
+
+static void log_i32(int32_t v)
+{
+    if (v < 0) {
+        log_ch('-');
+        log_u32((uint32_t)(-(v + 1)) + 1u);
+    } else {
+        log_u32((uint32_t)v);
+    }
+}
+
+static void log_hex(uint32_t v, int digits)
+{
+    static const char hex[] = "0123456789abcdef";
+    for (int i = digits - 1; i >= 0; i--) {
+        log_ch(hex[(v >> (i * 4)) & 0xfu]);
+    }
+}
+
 /* ---- ME-side worker (called once per customCoreSubmit) ---- */
 static int me_worker(int arg, void *job_ptr)
 {
     (void)arg;
-    VerifyJob *j = (VerifyJob *)((uintptr_t)job_ptr | 0x20000000u);
+    VerifyJob *j = (VerifyJob *)customCoreUncachedAddress((uintptr_t)job_ptr);
 
     if (j->cmd == JOB_CMD_INIT) {
         j->ret = open_avc_init(j->ctx, &j->cfg);
@@ -75,7 +132,7 @@ static int me_worker(int arg, void *job_ptr)
         if (r > 0 && j->frame.valid && j->yuv_dst) {
             uint32_t w = j->frame.width;
             uint32_t h = j->frame.height;
-            uint8_t *dst_y  = (uint8_t *)(((uintptr_t)j->yuv_dst & 0x0fffffffu) | 0x40000000u);
+            uint8_t *dst_y  = (uint8_t *)customCoreUncachedAddress((uintptr_t)j->yuv_dst);
             uint8_t *dst_cb = dst_y + w * h;
             uint8_t *dst_cr = dst_cb + (w >> 1) * (h >> 1);
             open_avc_detile_yuv420p(&j->frame, dst_y, w, dst_cb, w >> 1, dst_cr, w >> 1);
@@ -87,7 +144,7 @@ static int me_worker(int arg, void *job_ptr)
         if (r > 0 && j->frame.valid && j->yuv_dst) {
             uint32_t w = j->frame.width;
             uint32_t h = j->frame.height;
-            uint8_t *dst_y  = (uint8_t *)(((uintptr_t)j->yuv_dst & 0x0fffffffu) | 0x40000000u);
+            uint8_t *dst_y  = (uint8_t *)customCoreUncachedAddress((uintptr_t)j->yuv_dst);
             uint8_t *dst_cb = dst_y + w * h;
             uint8_t *dst_cr = dst_cb + (w >> 1) * (h >> 1);
             open_avc_detile_yuv420p(&j->frame, dst_y, w, dst_cb, w >> 1, dst_cr, w >> 1);
@@ -177,60 +234,49 @@ static int next_access_unit(const uint8_t *buf, int len, int *pos,
     return (*au_len > 0) ? 1 : 0;
 }
 
-static char g_log[16384];
-static int  g_log_len = 0;
-
-static void log_append(const char *s)
-{
-    int n = (int)strlen(s);
-    if (g_log_len + n < (int)sizeof(g_log) - 1) {
-        memcpy(g_log + g_log_len, s, n);
-        g_log_len += n;
-        g_log[g_log_len] = '\0';
-    }
-}
-
 static int main_thread(SceSize args, void *argp)
 {
     (void)args; (void)argp;
-    char line[256];
 
-    log_append("=== open-psp-avc hardware verify ===\n");
+    log_str("=== open-psp-avc hardware verify ===\n");
 
-    uint32_t total_alloc = MAX_STREAM_SIZE + MAX_AU_SIZE + 1024 + MAX_YUV_SIZE +
-                           COL_MV_BUF_SIZE + 65536 + 4096;
+    /* Extra MAX_AU_SIZE slack guarantees g_au_buf never crosses a 4 MiB DMA window */
+    uint32_t au_slot_bytes = (MAX_AU_SIZE + 1023u) & ~511u;
+    uint32_t total_alloc = MAX_STREAM_SIZE + au_slot_bytes * 2u + MAX_YUV_SIZE +
+                           COL_MV_BUF_SIZE + 65536u + 4096u;
     g_mem_uid = sceKernelAllocPartitionMemory(2, "open_avc_buf", PSP_SMEM_Low, total_alloc, NULL);
     if (g_mem_uid < 0) {
-        snprintf(line, sizeof(line), "ERR: alloc %u failed: 0x%08x\n",
-                 (unsigned)total_alloc, (unsigned)g_mem_uid);
-        log_append(line);
+        log_str("ERR: alloc "); log_u32(total_alloc);
+        log_str(" failed: 0x"); log_hex((uint32_t)g_mem_uid, 8); log_ch('\n');
         goto write_log;
     }
     uintptr_t base = ((uintptr_t)sceKernelGetBlockHeadAddr(g_mem_uid) + 511u) & ~(uintptr_t)511u;
-    g_au_buf     = (uint8_t *)base; base += (MAX_AU_SIZE + 1023u) & ~(uintptr_t)511u;
+    uintptr_t au_addr = base;
+    if (((au_addr ^ (au_addr + au_slot_bytes - 1u)) & 0x0fc00000u) != 0u) {
+        au_addr = (au_addr + 0x00400000u) & ~(uintptr_t)0x003fffffu;
+    }
+    g_au_buf     = (uint8_t *)au_addr;
+    base         = au_addr + au_slot_bytes;
     g_stream_buf = (uint8_t *)base; base += MAX_STREAM_SIZE;
     g_yuv_buf    = (uint8_t *)base; base += (MAX_YUV_SIZE + 63u) & ~(uintptr_t)63u;
     g_col_buf    = (uint8_t *)base; base += (COL_MV_BUF_SIZE + 63u) & ~(uintptr_t)63u;
     g_ctx_mem    = (uint8_t *)base;
 
     if (open_avc_ctx_size() > 65536u) {
-        snprintf(line, sizeof(line), "ERR: ctx_size %u > 65536\n",
-                 (unsigned)open_avc_ctx_size());
-        log_append(line);
+        log_str("ERR: ctx_size "); log_u32((uint32_t)open_avc_ctx_size());
+        log_str(" > 65536\n");
         goto write_log;
     }
 
     SceUID fd_in = sceIoOpen("host0:/results/bench480/in.h264", PSP_O_RDONLY, 0);
     if (fd_in < 0) {
-        snprintf(line, sizeof(line), "ERR: open in.h264 failed: 0x%08x\n", (unsigned)fd_in);
-        log_append(line);
+        log_str("ERR: open in.h264 failed: 0x"); log_hex((uint32_t)fd_in, 8); log_ch('\n');
         goto write_log;
     }
     int stream_len = sceIoRead(fd_in, g_stream_buf, MAX_STREAM_SIZE);
     sceIoClose(fd_in);
-    snprintf(line, sizeof(line), "Loaded in.h264: %d bytes (ctx=%u B)\n",
-             stream_len, (unsigned)open_avc_ctx_size());
-    log_append(line);
+    log_str("Loaded in.h264: "); log_i32(stream_len);
+    log_str(" bytes (ctx="); log_u32((uint32_t)open_avc_ctx_size()); log_str(" B)\n");
 
     /* Power on AVC ASIC & release reset */
     int pwr = sceSysconCtrlAvcPower(1);
@@ -244,25 +290,29 @@ static int main_thread(SceSize args, void *argp)
     CustomCoreBoot boot;
     int start_ret = customCoreStart((uint32_t)(uintptr_t)me_worker, &boot);
     int ready_ret = (start_ret == 0) ? wait_state(CORE_READY) : -99;
-    snprintf(line, sizeof(line), "pwr=%d start=%d ready=%d\n", pwr, start_ret, ready_ret);
-    log_append(line);
+    log_str("pwr="); log_i32(pwr);
+    log_str(" start="); log_i32(start_ret);
+    log_str(" ready="); log_i32(ready_ret); log_ch('\n');
 
     if (start_ret == 0 && ready_ret == 0) {
-        memset(&g_job, 0, sizeof(g_job));
+        OpenAvcCtx *me_ctx = (OpenAvcCtx *)customCoreUncachedAddress((uintptr_t)g_ctx_mem);
+        void *me_col       = (void *)customCoreUncachedAddress((uintptr_t)g_col_buf);
+
+        k_memset(&g_job, 0, sizeof(g_job));
         g_job.cmd = JOB_CMD_INIT;
-        g_job.ctx = (OpenAvcCtx *)(((uintptr_t)g_ctx_mem & 0x0fffffffu) | 0x40000000u);
+        g_job.ctx = me_ctx;
         g_job.cfg.max_width       = MAX_W;
         g_job.cfg.max_height      = MAX_H;
         g_job.cfg.max_refs        = 3;
         g_job.cfg.edram_mode      = OPEN_AVC_EDRAM_MODE5_4MB;
         g_job.cfg.dma_window_phys = ((uint32_t)(uintptr_t)g_au_buf) & 0x0fc00000u;
-        g_job.cfg.col_mv_buf      = (void *)(((uintptr_t)g_col_buf & 0x0fffffffu) | 0x40000000u);
+        g_job.cfg.col_mv_buf      = me_col;
         g_job.cfg.col_mv_buf_size = COL_MV_BUF_SIZE;
 
         submit_and_wait();
-        snprintf(line, sizeof(line), "open_avc_init: ret=%d au_buf=0x%08x win=0x%08x\n",
-                 (int)g_job.ret, (unsigned)(uintptr_t)g_au_buf, (unsigned)g_job.cfg.dma_window_phys);
-        log_append(line);
+        log_str("open_avc_init: ret="); log_i32(g_job.ret);
+        log_str(" au_buf=0x"); log_hex((uint32_t)(uintptr_t)g_au_buf, 8);
+        log_str(" win=0x"); log_hex(g_job.cfg.dma_window_phys, 8); log_ch('\n');
 
         if (g_job.ret == 0) {
             SceUID fd_out = sceIoOpen("host0:/results/bench480/out.yuv",
@@ -277,14 +327,14 @@ static int main_thread(SceSize args, void *argp)
 
             while (next_access_unit(g_stream_buf, stream_len, &pos, &au_ptr, &au_len)) {
                 if (au_len > MAX_AU_SIZE) {
-                    log_append("ERR: AU too large\n");
+                    log_str("ERR: AU too large\n");
                     break;
                 }
-                memcpy(g_au_buf, au_ptr, au_len);
-                memset(g_au_buf + au_len, 0, 32);
+                k_memcpy(g_au_buf, au_ptr, (size_t)au_len);
+                k_memset(g_au_buf + au_len, 0, 32);
 
                 g_job.cmd     = JOB_CMD_DECODE;
-                g_job.ctx     = (OpenAvcCtx *)(((uintptr_t)g_ctx_mem & 0x0fffffffu) | 0x40000000u);
+                g_job.ctx     = me_ctx;
                 g_job.au_phys = ((uint32_t)(uintptr_t)g_au_buf) & 0x0fffffffu;
                 g_job.au_size = (uint32_t)au_len;
                 g_job.yuv_dst = g_yuv_buf;
@@ -293,14 +343,17 @@ static int main_thread(SceSize args, void *argp)
                 uint32_t dt = submit_and_wait();
                 total_us += dt;
 
-                snprintf(line, sizeof(line),
-                         "AU %2d: len=%5d ret=%d err=%u 0002=%04x dt=%u us | out=%d %ux%u poc=%d type=%u\n",
-                         au_idx, au_len, (int)g_job.ret,
-                         (unsigned)g_job.stats.last_error, (unsigned)g_job.stats.hw_status_0002,
-                         (unsigned)dt, (int)g_job.frame.valid,
-                         (unsigned)g_job.frame.width, (unsigned)g_job.frame.height,
-                         (int)g_job.frame.poc, (unsigned)g_job.frame.slice_type);
-                log_append(line);
+                log_str("AU "); log_i32(au_idx);
+                log_str(": len="); log_i32(au_len);
+                log_str(" ret="); log_i32(g_job.ret);
+                log_str(" err="); log_u32(g_job.stats.last_error);
+                log_str(" 0002="); log_hex(g_job.stats.hw_status_0002, 4);
+                log_str(" dt="); log_u32(dt);
+                log_str(" us | out="); log_u32(g_job.frame.valid);
+                log_ch(' '); log_u32(g_job.frame.width);
+                log_ch('x'); log_u32(g_job.frame.height);
+                log_str(" poc="); log_i32(g_job.frame.poc);
+                log_str(" type="); log_u32(g_job.frame.slice_type); log_ch('\n');
 
                 if (g_job.ret < 0) break;
 
@@ -317,7 +370,7 @@ static int main_thread(SceSize args, void *argp)
             /* Flush remaining reordered frames */
             for (;;) {
                 g_job.cmd     = JOB_CMD_FLUSH;
-                g_job.ctx     = (OpenAvcCtx *)(((uintptr_t)g_ctx_mem & 0x0fffffffu) | 0x40000000u);
+                g_job.ctx     = me_ctx;
                 g_job.yuv_dst = g_yuv_buf;
                 g_job.ret     = 0;
                 submit_and_wait();
@@ -327,21 +380,23 @@ static int main_thread(SceSize args, void *argp)
                     uint32_t yuv_bytes = g_job.frame.width * g_job.frame.height * 3u / 2u;
                     sceIoWrite(fd_out, g_yuv_buf, yuv_bytes);
                 }
-                snprintf(line, sizeof(line), "FLUSH: %ux%u poc=%d type=%u\n",
-                         (unsigned)g_job.frame.width, (unsigned)g_job.frame.height,
-                         (int)g_job.frame.poc, (unsigned)g_job.frame.slice_type);
-                log_append(line);
+                log_str("FLUSH: "); log_u32(g_job.frame.width);
+                log_ch('x'); log_u32(g_job.frame.height);
+                log_str(" poc="); log_i32(g_job.frame.poc);
+                log_str(" type="); log_u32(g_job.frame.slice_type); log_ch('\n');
             }
 
             if (fd_out >= 0) sceIoClose(fd_out);
 
-            snprintf(line, sizeof(line), "DONE: aus=%d out_frames=%d total_us=%u avg_us=%u\n",
-                     au_idx, out_frames, (unsigned)total_us,
-                     au_idx > 0 ? (unsigned)(total_us / (uint32_t)au_idx) : 0u);
-            log_append(line);
+            log_str("DONE: aus="); log_i32(au_idx);
+            log_str(" out_frames="); log_i32(out_frames);
+            log_str(" total_us="); log_u32(total_us);
+            log_str(" avg_us=");
+            log_u32(au_idx > 0 ? (total_us / (uint32_t)au_idx) : 0u);
+            log_ch('\n');
 
             g_job.cmd = JOB_CMD_SHUTDOWN;
-            g_job.ctx = (OpenAvcCtx *)(((uintptr_t)g_ctx_mem & 0x0fffffffu) | 0x40000000u);
+            g_job.ctx = me_ctx;
             submit_and_wait();
         }
 
