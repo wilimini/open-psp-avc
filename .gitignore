@@ -1,0 +1,8 @@
+build/
+test_streams/
+*.o
+*.a
+*.elf
+*.prx
+*.yuv
+*.h264
