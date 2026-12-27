@@ -40,8 +40,8 @@ static void test_edram_geometry(void)
     memset(&f, 0, sizeof(f));
     avc_edram_fill_frame_addrs(&ctx, 0, &f);
     assert(f.y_even_top == 0xa0002000u);
-    assert(f.y_even_bot == 0xa0202000u);
-    assert(f.y_odd_top  == 0xa000a000u);
+    assert(f.y_odd_top  == 0xa0202000u);
+    assert(f.y_even_bot == 0xa000a000u);
     assert(f.y_odd_bot  == 0xa020a000u);
 
     /* 720x480, 3 refs, Slim Mode 5 (matches Sony g_avc_pool_table) */
